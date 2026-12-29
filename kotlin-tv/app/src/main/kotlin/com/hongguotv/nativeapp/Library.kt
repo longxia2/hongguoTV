@@ -89,6 +89,15 @@ class Library(context: Context) {
             viewing = viewing.copy(showNetworkSpeed = value)
             put("showNetworkSpeed", value)
         }
+    var longPressSpeed: Float
+        get() = viewing.longPressSpeed
+        set(value) {
+            val next = PlaybackSpeed.normalizeLongPress(value)
+            if (next != viewing.longPressSpeed) {
+                viewing = viewing.copy(longPressSpeed = next)
+                put("longPressSpeed", next)
+            }
+        }
     var portraitPlayback: Boolean
         get() = viewing.portraitPlayback
         set(value) {

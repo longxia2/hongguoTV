@@ -15,6 +15,16 @@ class PlaybackSpeedTest {
     }
 
     @Test
+    fun invalidSavedLongPressSpeedsResetToDefault() {
+        for (value in listOf(Float.NaN, Float.POSITIVE_INFINITY, 0f, 1f, 1.25f, 4f)) {
+            assertEquals(PlaybackSpeed.DEFAULT_LONG_PRESS, PlaybackSpeed.normalizeLongPress(value))
+        }
+        for (value in PlaybackSpeed.longPressOptions) {
+            assertEquals(value, PlaybackSpeed.normalizeLongPress(value))
+        }
+    }
+
+    @Test
     fun labelsRemainReadableAcrossDeviceLocales() {
         val original = Locale.getDefault()
         try {

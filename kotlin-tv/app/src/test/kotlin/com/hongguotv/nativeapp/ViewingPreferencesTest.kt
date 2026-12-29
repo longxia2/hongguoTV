@@ -34,6 +34,14 @@ class ViewingPreferencesTest {
         assertTrue(ViewingPreferences.decode(mapOf("showNetworkSpeed" to true)).showNetworkSpeed)
         assertFalse(ViewingPreferences.decode(mapOf("showNetworkSpeed" to "true")).showNetworkSpeed)
     }
+
+    @Test fun longPressSpeedDefaultsAndNormalizesSavedValue() {
+        assertEquals(2f, ViewingPreferences.decode(emptyMap<String, Any>()).longPressSpeed)
+        assertEquals(2.5f, ViewingPreferences.decode(mapOf("longPressSpeed" to 2.5f)).longPressSpeed)
+        assertEquals(3f, ViewingPreferences.decode(mapOf("longPressSpeed" to 3f)).longPressSpeed)
+        assertEquals(2f, ViewingPreferences.decode(mapOf("longPressSpeed" to 1f)).longPressSpeed)
+        assertEquals(2f, ViewingPreferences.decode(mapOf("longPressSpeed" to "3.0")).longPressSpeed)
+    }
     @Test fun oldInstallKeepsHomeAndAutoplay() {
         val p = ViewingPreferences.decode(emptyMap<String, Any>())
         assertEquals(0, p.initialTab())

@@ -131,6 +131,7 @@ class MainActivity : Activity() {
             "speed" -> {
                 val speed = body.getDouble("value").toFloat()
                 require(speed in PlaybackSpeed.options)
+                stopLongPressSpeed()
                 library.playbackSpeed = speed
                 player?.setPlaybackSpeed(speed)
             }
@@ -503,6 +504,8 @@ class MainActivity : Activity() {
     private var touchExit: TextView? = null
     private var remotePlaybackGuide: TextView? = null
     private var touchSeekMediaId: String? = null
+    private var touchSeekStartPosition = -1L
+    private var touchSeekTargetPosition = -1L
     // Consume the entire shortcut press, even when ACTION_DOWN opens a focusable panel.
     private val playerShortcutKeys = mutableSetOf<Int>()
     private data class PlayerBackPress(val downTime: Long, val deviceId: Int, val source: Int)
@@ -511,6 +514,17 @@ class MainActivity : Activity() {
     private var pendingEpisodeSwitch: Runnable? = null
     private var automaticEpisodeFrom = -1
     private var automaticEpisodeAt = -1L
+    private var longPressSpeedActive = false
+    private var upKeyTracking = false
+    private var upKeyDownAt = 0L
+    private var upKeyHoldTrigger: Runnable? = null
+    private var upKeyReleaseGrace: Runnable? = null
+    private var speedBoostHint: TextView? = null
+    private var cleanPaused = false
+    private var centerKeyTracking = false
+    private var centerLongPressTriggered = false
+    private var centerKeyCode: Int? = null
+    private var centerKeyHoldTrigger: Runnable? = null
 
     private fun cancelEpisodeSwitch() {
         pendingEpisodeSwitch?.let(main::removeCallbacks)
@@ -2517,6 +2531,10 @@ class MainActivity : Activity() {
                     content.addView(text("关闭后保持所选清晰度；片源不足时使用最高可用档，播放失败时可手动切换清晰度或解码方式。", 14f, muted))
                     lateinit var speed: TextView
                     speed = setting("默认倍速  ·  ${PlaybackSpeed.label(library.playbackSpeed)}") { showSpeedPicker(speed, false) }
+                    lateinit var longPressSpeed: TextView
+                    longPressSpeed = setting("长按上键加速  ·  ${PlaybackSpeed.label(library.longPressSpeed)}") {
+                        showLongPressSpeedPicker(longPressSpeed, false)
+                    }
                     lateinit var danmaku: TextView
                     danmaku = setting("弹幕设置") { social.settings(danmaku) }
                     lateinit var frame: TextView
@@ -3097,6 +3115,9 @@ class MainActivity : Activity() {
             automaticEpisodeFrom = -1
             automaticEpisodeAt = -1L
         }
+        stopLongPressSpeed()
+        cancelCenterKeyPress()
+        cleanPaused = false
         cancelEpisodeSwitch()
         cancelNextSeason()
         seasonSuppressed = false
@@ -3221,7 +3242,16 @@ class MainActivity : Activity() {
                     setShutterBackgroundColor(Color.BLACK)
                     setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
                     setOnClickListener { toggleTouchControls() }
-                    installEpisodeSwipe { direction, downTime -> skipEpisode(direction, downTime) }
+                    installEpisodeSwipe(
+                        onSwipe = { direction, downTime -> skipEpisode(direction, downTime) },
+                        onSingleTap = { toggleTouchControls() },
+                        onDoubleTap = { handleTouchDoubleTap() },
+                        onLongPressStart = { startLongPressSpeed() },
+                        onLongPressEnd = { stopLongPressSpeed() },
+                        onSeekStart = { beginTouchSeek() },
+                        onSeekMove = { fraction -> updateTouchSeek(fraction) },
+                        onSeekEnd = { _, commit -> finishTouchSeek(commit) },
+                    )
                     isFocusable = false
                 }
             playerView = view
@@ -3241,6 +3271,13 @@ class MainActivity : Activity() {
                 visibility = View.GONE
             }
             root.addView(seekHint, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+            speedBoostHint = text("", 16f, Color.WHITE).apply {
+                setPadding(dp(14), dp(6), dp(14), dp(6))
+                background = rounded(Color.argb(175, 11, 15, 21))
+                setTypeface(null, Typeface.BOLD)
+                visibility = View.GONE
+            }
+            root.addView(speedBoostHint, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
             social.attach(root)
             playbackStatus = column().apply {
                 gravity = Gravity.END
@@ -3295,7 +3332,7 @@ class MainActivity : Activity() {
             hud.addView(progressBar, lp(-1, dp(4)))
             touchSeekBar = buildTouchSeekBar().also { hud.addView(it, lp(-1, dp(48))) }
             remotePlaybackGuide =
-                text("观看时 ↑ 上一集  ↓ 下一集  ← → 快退/快进\n确认 暂停/继续并打开菜单 · 菜单键 打开菜单", 13f, Color.LTGRAY)
+                text("观看时 ↑ 上一集（长按加速） ↓ 下一集  ← → 快退/快进\n确认 暂停并开菜单（长按无UI暂停） · 菜单键 打开菜单", 13f, Color.LTGRAY)
                     .apply { setPadding(0, dp(12), 0, 0) }
                     .also { hud.addView(it) }
             controls =
@@ -4447,6 +4484,9 @@ class MainActivity : Activity() {
             attemptRelayPlayback(retryPosition, retryAutoplay)
             return
         }
+        stopLongPressSpeed()
+        cancelCenterKeyPress()
+        cleanPaused = false
         playError = true
         player?.pause()
         if (video != null && problem is PlaybackException &&
@@ -4534,6 +4574,11 @@ class MainActivity : Activity() {
             params.rightMargin = side
             status.layoutParams = params
         }
+        speedBoostHint?.let { hint ->
+            val params = hint.layoutParams as FrameLayout.LayoutParams
+            params.topMargin = bottom
+            hint.layoutParams = params
+        }
     }
 
     private fun toggleTouchControls() {
@@ -4543,6 +4588,67 @@ class MainActivity : Activity() {
             episodePanel != null -> episodePanel?.dismiss()
             panel && touchControls -> if (waitingForFirstFrame) hidePanel() else hidePlaybackOverlay()
             else -> showPanel(touch = true)
+        }
+    }
+
+    private fun handleTouchDoubleTap() {
+        if (!foreground || screen != "player" || playerModalOpen()) return
+        if (playError || recoveryDisplayActive) return
+        if (episodePanel != null) {
+            episodePanel?.dismiss()
+            return
+        }
+        if (playerControlsOpen()) {
+            val play = !(player?.playWhenReady ?: requestedAutoplay)
+            requestPlayback(play)
+        } else {
+            toggleCleanPause()
+        }
+    }
+
+    private fun beginTouchSeek() {
+        if (!foreground || screen != "player" || playerModalOpen() || !playbackReady) return
+        val p = player ?: return
+        if (p.duration <= 0) return
+        stopLongPressSpeed()
+        touchSeekStartPosition = pendingSeek ?: p.currentPosition
+        touchSeekTargetPosition = touchSeekStartPosition
+    }
+
+    private fun updateTouchSeek(fraction: Float) {
+        val p = player ?: return
+        val start = touchSeekStartPosition
+        val duration = p.duration
+        if (start < 0L || duration <= 0L) return
+        val span = duration.coerceIn(30_000L, 120_000L)
+        val target = (start + (fraction * span).toLong()).coerceIn(0L, (duration - 500L).coerceAtLeast(0L))
+        touchSeekTargetPosition = target
+        val deltaSec = (target - start) / 1000L
+        val deltaText = if (deltaSec >= 0L) "+${deltaSec}秒" else "${deltaSec}秒"
+        seekHint?.apply {
+            animate().cancel()
+            alpha = 1f
+            text = "${formatTime(target)} / ${formatTime(duration)}  ($deltaText)"
+            visibility = View.VISIBLE
+        }
+    }
+
+    private fun finishTouchSeek(commit: Boolean) {
+        val target = touchSeekTargetPosition
+        touchSeekStartPosition = -1L
+        touchSeekTargetPosition = -1L
+        if (commit && target >= 0L && screen == "player" && playbackReady) {
+            cleanPaused = false
+            seekTo(target)
+            seekHint?.apply {
+                animate().cancel()
+                alpha = 1f
+                visibility = View.VISIBLE
+                animate().alpha(0f).setStartDelay(900).setDuration(180)
+                    .withEndAction { visibility = View.GONE }.start()
+            }
+        } else {
+            hideSeekHint()
         }
     }
 
@@ -4600,7 +4706,7 @@ class MainActivity : Activity() {
 
     private fun hidePlaybackOverlay() {
         main.removeCallbacks(hideHud)
-        if (waitingForFirstFrame && !playError && !hideAutoplayOverlay) {
+        if (waitingForFirstFrame && !playError && !hideAutoplayOverlay && !cleanPaused) {
             hud.visibility = View.VISIBLE
             return
         }
@@ -4609,6 +4715,7 @@ class MainActivity : Activity() {
         controls.visibility = View.GONE
         controls.clearFocus()
         hud.visibility = View.GONE
+        hideSeekHint()
         updatePersistentProgress()
         updateClock()
     }
@@ -4735,13 +4842,13 @@ class MainActivity : Activity() {
     }
 
     private fun updateClock() {
-        playbackClock?.visibility = if (screen == "player" && library.clockMode != 0 &&
+        playbackClock?.visibility = if (screen == "player" && !cleanPaused && library.clockMode != 0 &&
             (library.clockMode == 2 || hud.visibility == View.VISIBLE)) View.VISIBLE else View.GONE
     }
 
     private fun updatePlaybackNetworkSpeed(now: Long) {
         val label = playbackNetworkSpeed ?: return
-        if (!library.showNetworkSpeed) {
+        if (!library.showNetworkSpeed || cleanPaused) {
             if (label.visibility != View.GONE) {
                 label.visibility = View.GONE
                 networkSpeed.reset()
@@ -4756,6 +4863,7 @@ class MainActivity : Activity() {
 
     private fun showHud() {
         if (screen != "player") return
+        cleanPaused = false
         hideSeekHint()
         hideAutoplayOverlay = false
         hud.visibility = View.VISIBLE
@@ -4811,11 +4919,15 @@ class MainActivity : Activity() {
             if (duration > 0) (position * 1000 / duration).toInt().coerceIn(0, 1000) else 0
     }
 
-    private fun requestPlayback(play: Boolean) {
+    private fun requestPlayback(play: Boolean) = setPlaybackState(play, showOverlay = true)
+
+    private fun setPlaybackState(play: Boolean, showOverlay: Boolean) {
+        if (play || showOverlay) cleanPaused = false
         requestedAutoplay = play
         pausedForLifecycle = !play
         if (play) sleepStopped = false
         if (!play) {
+            stopLongPressSpeed()
             player?.pause()
             retryAutoplay = false
             saveProgress()
@@ -4828,8 +4940,15 @@ class MainActivity : Activity() {
         }
         if (!play) window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         else window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        showHud()
-        updatePlaybackText()
+        if (showOverlay) {
+            showHud()
+            updatePlaybackText()
+        } else {
+            hidePlaybackOverlay()
+            updatePlaybackNetworkSpeed(android.os.SystemClock.elapsedRealtime())
+            updateSeasonBanner()
+            updatePlaybackText()
+        }
         syncMediaSession()
         // Updating the label is sufficient; rebuilding here loses the focused control.
     }
@@ -4914,6 +5033,9 @@ class MainActivity : Activity() {
     }
 
     private fun stopForSleep() {
+        stopLongPressSpeed()
+        cancelCenterKeyPress()
+        cleanPaused = false
         cancelEpisodeSwitch()
         cancelNextSeason()
         sleepStopped = true
@@ -4992,7 +5114,7 @@ class MainActivity : Activity() {
     private fun updatePersistentProgress() {
         val bar = persistentBar ?: return
         if (!library.isLoaded) return
-        val visible = PlaybackProgressDisplay.visible(library.alwaysShowProgress, screen == "player", hud.visibility == View.VISIBLE, playError)
+        val visible = !cleanPaused && PlaybackProgressDisplay.visible(library.alwaysShowProgress, screen == "player", hud.visibility == View.VISIBLE, playError)
         bar.visibility = if (visible) View.VISIBLE else View.GONE
         if (visible) bar.progress = PlaybackProgressDisplay.value(currentPosition(), player?.duration ?: 0L)
     }
@@ -5030,6 +5152,7 @@ class MainActivity : Activity() {
     private fun seek(direction: Int, repeat: Int) {
         val p = player ?: return
         if (!playbackReady) return
+        cleanPaused = false
         val duration = p.duration
         if (duration <= 0) return
         val step = if (repeat > 4) 30000 else 10000
@@ -5057,6 +5180,9 @@ class MainActivity : Activity() {
     }
 
     private fun showPanel(touch: Boolean = touchControls) {
+        stopLongPressSpeed()
+        cancelCenterKeyPress()
+        cleanPaused = false
         seasonBanner?.visibility = View.GONE
         if (playError || recoveryDisplayActive) return
         if (episodePanel != null) { showHud(); return }
@@ -5169,6 +5295,7 @@ class MainActivity : Activity() {
             "自动降低清晰度 ${if (library.autoQualityDowngrade) "开启" else "关闭"}",
             "播放方向 ${if (library.portraitPlayback) "竖屏" else "横屏"}",
             "显示网速 ${if (library.showNetworkSpeed) "开启" else "关闭"}",
+            "长按上键加速 ${PlaybackSpeed.label(library.longPressSpeed)}",
         ), anchor, { choice ->
             main.post {
                 if (screen == "player" && anchor.isAttachedToWindow) when (choice) {
@@ -5191,6 +5318,7 @@ class MainActivity : Activity() {
                         updatePlaybackNetworkSpeed(android.os.SystemClock.elapsedRealtime())
                         showPlaybackSettings(anchor)
                     }
+                    13 -> showLongPressSpeedPicker(anchor, true)
                     9 -> {
                         val format = if (playbackReady) player?.videoFormat else null
                         val decoder = if (playbackReady) playerDiagnostics?.videoDecoder else null
@@ -5296,6 +5424,158 @@ class MainActivity : Activity() {
                 anchor.text = (if (inPlayer) "倍速 " else "默认倍速  ·  ") + PlaybackSpeed.label(library.playbackSpeed)
             if (inPlayer) { updatePlaybackText(); showHud() }
         }, selected = speeds.indexOf(library.playbackSpeed))
+    }
+
+    private fun showLongPressSpeedPicker(anchor: TextView, inPlayer: Boolean = true) {
+        val speeds = PlaybackSpeed.longPressOptions
+        tvTools.choose(
+            "长按上键加速档位",
+            speeds.map(PlaybackSpeed::label),
+            anchor,
+            { index ->
+                library.longPressSpeed = speeds[index]
+                if (!inPlayer) {
+                    anchor.text = "长按上键加速  ·  ${PlaybackSpeed.label(library.longPressSpeed)}"
+                } else {
+                    updatePlaybackText()
+                    showHud()
+                }
+            },
+            selected = speeds.indexOf(library.longPressSpeed),
+            onBack = if (inPlayer && anchor.tag == "playback-settings") ({ showPlaybackSettings(anchor) }) else null,
+        )
+    }
+
+    private fun startLongPressSpeed() {
+        if (!foreground || screen != "player" || playerModalOpen() || playerControlsOpen()) {
+            upKeyTracking = false
+            return
+        }
+        val p = player ?: run {
+            upKeyTracking = false
+            return
+        }
+        if (!playbackReady || !p.playWhenReady) {
+            upKeyTracking = false
+            return
+        }
+        longPressSpeedActive = true
+        p.setPlaybackSpeed(library.longPressSpeed)
+        speedBoostHint?.apply {
+            text = "${PlaybackSpeed.label(library.longPressSpeed)} 加速中"
+            visibility = View.VISIBLE
+        }
+        if (hud.visibility == View.VISIBLE) updatePlaybackText()
+    }
+
+    private fun stopLongPressSpeed() {
+        upKeyHoldTrigger?.let(main::removeCallbacks)
+        upKeyHoldTrigger = null
+        upKeyReleaseGrace?.let(main::removeCallbacks)
+        upKeyReleaseGrace = null
+        upKeyTracking = false
+        val wasActive = longPressSpeedActive
+        longPressSpeedActive = false
+        speedBoostHint?.visibility = View.GONE
+        if (wasActive) {
+            player?.setPlaybackSpeed(library.playbackSpeed)
+            if (screen == "player" && hud.visibility == View.VISIBLE) updatePlaybackText()
+        }
+    }
+
+    private fun handlePlayerUpKey(event: KeyEvent) {
+        when (event.action) {
+            KeyEvent.ACTION_DOWN -> {
+                upKeyReleaseGrace?.let(main::removeCallbacks)
+                upKeyReleaseGrace = null
+                if (longPressSpeedActive) return
+                if (!upKeyTracking || event.repeatCount == 0) {
+                    upKeyHoldTrigger?.let(main::removeCallbacks)
+                    upKeyTracking = true
+                    upKeyDownAt = event.downTime
+                    val trigger = Runnable {
+                        upKeyHoldTrigger = null
+                        if (upKeyTracking) startLongPressSpeed()
+                    }
+                    upKeyHoldTrigger = trigger
+                    main.postDelayed(trigger, 350L)
+                }
+            }
+            KeyEvent.ACTION_UP -> {
+                upKeyHoldTrigger?.let(main::removeCallbacks)
+                upKeyHoldTrigger = null
+                if (longPressSpeedActive) {
+                    upKeyReleaseGrace?.let(main::removeCallbacks)
+                    val release = Runnable {
+                        upKeyReleaseGrace = null
+                        stopLongPressSpeed()
+                    }
+                    upKeyReleaseGrace = release
+                    main.postDelayed(release, 120L)
+                } else if (upKeyTracking) {
+                    val pressedAt = upKeyDownAt
+                    upKeyTracking = false
+                    if (!event.isCanceled) skipEpisode(-1, pressedAt)
+                }
+            }
+        }
+    }
+
+    private fun cancelCenterKeyPress(consumeUp: Boolean = false) {
+        centerKeyHoldTrigger?.let(main::removeCallbacks)
+        centerKeyHoldTrigger = null
+        if (consumeUp) centerKeyCode?.let(playerShortcutKeys::add)
+        centerKeyTracking = false
+        centerLongPressTriggered = false
+        centerKeyCode = null
+    }
+
+    private fun toggleCleanPause() {
+        if (!foreground || screen != "player" || playerModalOpen() || playerControlsOpen()) return
+        if (cleanPaused) {
+            setPlaybackState(play = true, showOverlay = false)
+        } else {
+            cleanPaused = true
+            setPlaybackState(play = false, showOverlay = false)
+        }
+    }
+
+    private fun handlePlayerCenterKey(event: KeyEvent) {
+        when (event.action) {
+            KeyEvent.ACTION_DOWN -> {
+                if (event.repeatCount == 0) {
+                    cancelCenterKeyPress()
+                    centerKeyTracking = true
+                    centerLongPressTriggered = false
+                    centerKeyCode = event.keyCode
+                    val trigger = Runnable {
+                        centerKeyHoldTrigger = null
+                        if (centerKeyTracking) {
+                            centerLongPressTriggered = true
+                            toggleCleanPause()
+                        }
+                    }
+                    centerKeyHoldTrigger = trigger
+                    main.postDelayed(trigger, 350L)
+                }
+            }
+            KeyEvent.ACTION_UP -> {
+                centerKeyHoldTrigger?.let(main::removeCallbacks)
+                centerKeyHoldTrigger = null
+                val wasTracking = centerKeyTracking
+                val wasLongPress = centerLongPressTriggered
+                centerKeyTracking = false
+                centerLongPressTriggered = false
+                centerKeyCode = null
+                if (!wasTracking || wasLongPress || event.isCanceled) return
+                if (cleanPaused) {
+                    setPlaybackState(play = true, showOverlay = false)
+                } else {
+                    togglePlayback()
+                    showPanel()
+                }
+            }
+        }
     }
 
     private fun showQualityPicker(anchor: TextView, inPlayer: Boolean) {
@@ -5431,7 +5711,7 @@ class MainActivity : Activity() {
     }
 
     private fun updateSeasonBanner() {
-        seasonBanner?.visibility = if (screen == "player" && !panel &&
+        seasonBanner?.visibility = if (screen == "player" && !cleanPaused && !panel &&
             episodePanel == null && !tvTools.showing && !playError && !sleepStopped) View.VISIBLE else View.GONE
     }
 
@@ -5569,11 +5849,16 @@ class MainActivity : Activity() {
         episodePanel = null
         oldPanel?.dismiss()
         foreground = wasForeground
+        stopLongPressSpeed()
+        cancelCenterKeyPress()
+        cleanPaused = false
         hideSeekHint()
         main.removeCallbacks(hideHud)
         main.removeCallbacks(seekRunnable)
         pendingSeek = null
         touchSeekMediaId = null
+        touchSeekStartPosition = -1L
+        touchSeekTargetPosition = -1L
         playerListener?.let { player?.removeListener(it) }
         playerListener = null
         player?.removeListener(bufferingIndicator)
@@ -5584,6 +5869,7 @@ class MainActivity : Activity() {
         playerView?.player = null
         playerView = null
         seekHint = null
+        speedBoostHint = null
         persistentBar = null
         playbackStatus?.visibility = View.GONE
         playbackStatus = null
@@ -5720,6 +6006,12 @@ class MainActivity : Activity() {
                 return true
             }
             if (playerModalOpen()) {
+                if (upKeyTracking || longPressSpeedActive) stopLongPressSpeed()
+                if (centerKeyTracking) {
+                    val trackedKey = centerKeyCode
+                    cancelCenterKeyPress(consumeUp = event.action != KeyEvent.ACTION_UP || key != trackedKey)
+                    if (key == trackedKey) return true
+                }
                 if (key == KeyEvent.KEYCODE_BACK) playerBackPress = null
                 return super.dispatchKeyEvent(event)
             }
@@ -5770,15 +6062,27 @@ class MainActivity : Activity() {
                     }
                 return true
             }
-            if (!playerControlsOpen()) {
+            if (playerControlsOpen()) {
+                if (upKeyTracking || longPressSpeedActive) stopLongPressSpeed()
+                if (centerKeyTracking) {
+                    val trackedKey = centerKeyCode
+                    cancelCenterKeyPress(consumeUp = event.action != KeyEvent.ACTION_UP || key != trackedKey)
+                    if (key == trackedKey) return true
+                }
+            } else {
+                if (key == KeyEvent.KEYCODE_DPAD_UP) {
+                    handlePlayerUpKey(event)
+                    return true
+                }
+                if (key == KeyEvent.KEYCODE_DPAD_CENTER || key == KeyEvent.KEYCODE_ENTER) {
+                    handlePlayerCenterKey(event)
+                    return true
+                }
                 if (
                     key in
                         listOf(
                             KeyEvent.KEYCODE_DPAD_LEFT,
                             KeyEvent.KEYCODE_DPAD_RIGHT,
-                            KeyEvent.KEYCODE_DPAD_CENTER,
-                            KeyEvent.KEYCODE_ENTER,
-                            KeyEvent.KEYCODE_DPAD_UP,
                             KeyEvent.KEYCODE_DPAD_DOWN,
                         )
                 ) {
@@ -5788,13 +6092,7 @@ class MainActivity : Activity() {
                         when (key) {
                             KeyEvent.KEYCODE_DPAD_LEFT -> seek(-1, event.repeatCount)
                             KeyEvent.KEYCODE_DPAD_RIGHT -> seek(1, event.repeatCount)
-                            KeyEvent.KEYCODE_DPAD_CENTER,
-                            KeyEvent.KEYCODE_ENTER -> if (event.repeatCount == 0) {
-                                togglePlayback()
-                                showPanel()
-                            }
                             KeyEvent.KEYCODE_DPAD_DOWN -> if (event.repeatCount == 0) skipEpisode(1, event.downTime)
-                            KeyEvent.KEYCODE_DPAD_UP -> if (event.repeatCount == 0) skipEpisode(-1, event.downTime)
                             else -> showHud()
                         }
                     }
@@ -5891,6 +6189,9 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        stopLongPressSpeed()
+        cancelCenterKeyPress()
+        cleanPaused = false
         cancelEpisodeSwitch()
         playerShortcutKeys.clear()
         playerBackPress = null
